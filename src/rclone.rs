@@ -471,6 +471,25 @@ impl Rclone {
         Ok(Self::with_env(bin, s3_crypt_env(conn, &pw, &salt), secrets))
     }
 
+    /// Bind `bin` to the bucket without the crypt layer, for checks that must
+    /// not depend on crypt keys (e.g. whether the prefix already holds data).
+    pub fn connect_plain(bin: PathBuf, conn: &S3Conn) -> Self {
+        let env: Vec<(String, String)> = s3_crypt_env(conn, "", "")
+            .into_iter()
+            .filter(|(k, _)| !k.starts_with("RCLONE_CRYPT_"))
+            .collect();
+        Self::with_env(bin, env, vec![conn.secret_access_key.clone()])
+    }
+
+    /// Whether anything exists at `path`. A missing path is empty.
+    pub fn is_empty(&self, path: &str) -> Result<bool, String> {
+        match self.run(&["lsf", "--max-depth", "1", path], None, SHORT_TIMEOUT) {
+            Ok(out) => Ok(out.trim().is_empty()),
+            Err(e) if e.code == Some(EXIT_DIR_NOT_FOUND) => Ok(true),
+            Err(e) => Err(format!("list {path}: {e}")),
+        }
+    }
+
     pub(crate) fn bare(bin: PathBuf) -> Self {
         Self {
             bin,

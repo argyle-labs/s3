@@ -9,7 +9,7 @@
 //! ```json
 //! {"endpoint":"https://s3.example.com","region":"auto","bucket":"backups",
 //!  "prefix":"immich","addressing":"path","accessKeyId":"AKIA...",
-//!  "keepLast":10,"objectLock":true}
+//!  "keepLast":10,"requireVersioning":true}
 //! ```
 //!
 //! ## Keys and integrity
@@ -31,8 +31,18 @@
 //!
 //! Remote deletions mirror the stage's prunes but never take a group (the
 //! slot's parent path) below `keepLast` (default 10); a slot that would is kept
-//! and reported. With `objectLock`, `open` refuses a bucket without versioning,
-//! so deletes leave prior versions recoverable under the bucket's own rules.
+//! and reported. With `requireVersioning`, `open` refuses a bucket without
+//! versioning, so deletes leave prior versions recoverable under the bucket's
+//! own lifecycle rules. This is not S3 Object Lock: retention locks are set on
+//! the bucket by its owner, and the plugin neither sets nor checks them.
+//!
+//! ## Slots without a sidecar
+//!
+//! A remote slot with no checksum sidecar (written before sidecars existed, or
+//! by another tool) is refused on pull and reported, never silently trusted. To
+//! bring one in, restore it from a host that still holds it locally: that
+//! host's next sync verifies the remote copy against its stage and writes the
+//! sidecar.
 //!
 //! ## Reconcile, and why `sync` is safe on its own
 //!
@@ -143,9 +153,9 @@ pub struct S3TargetConfig {
     /// Remote slots per group never deleted below this count. Default 10.
     #[orca(default)]
     pub keep_last: Option<usize>,
-    /// Require bucket versioning so deleted slots stay recoverable.
+    /// Refuse a bucket without versioning, so deleted slots stay recoverable.
     #[orca(default)]
-    pub object_lock: bool,
+    pub require_versioning: bool,
     /// Absolute local stage dir. Defaults to
     /// `<orca state dir>/backup-stage/s3-<name>`.
     #[orca(default)]
@@ -1282,6 +1292,13 @@ pub(crate) fn reconcile(
         remote.push(stage, &p.push)?;
         to_verify.extend(p.push.iter().cloned());
     }
+    // Synced slots never verified (e.g. from before verification existed).
+    to_verify.extend(
+        minus(&local.committed, &excluded)
+            .intersection(&minus(&remote_all, &deletable))
+            .filter(|s| !held.contains(*s))
+            .cloned(),
+    );
     // A slot pushed this pass that fails verification is taken back off the
     // remote so the next pass pushes it again. An adopted slot (same path
     // already remote) is another host's copy: a mismatch is a conflict and the
@@ -1370,6 +1387,13 @@ fn open_stage(name: &str) -> Result<(S3TargetConfig, PathBuf), String> {
     Ok((cfg, stage))
 }
 
+/// Whether the target's bucket prefix holds anything, read without crypt keys.
+pub fn remote_is_empty(name: &str, cfg: &S3TargetConfig) -> Result<bool, String> {
+    let key = secret(name, &cfg.secret_key_ref(name), "secret access key")?;
+    Rclone::connect_plain(rclone::resolve()?, &cfg.conn(key))
+        .is_empty(&rclone::s3_root(&cfg.bucket, &cfg.prefix))
+}
+
 fn secret(name: &str, reference: &str, what: &str) -> Result<String, String> {
     plugin_toolkit::secrets::get_required(reference)
         .map_err(|e| format!("s3 target `{name}`: {what} ({reference}): {e:#}"))
@@ -1422,9 +1446,9 @@ impl BackupTargetPlugin for S3BackupTarget {
     fn open(&self, name: &str) -> Result<String, String> {
         let (cfg, stage) = open_stage(name)?;
         let rc = connect(name, &cfg)?;
-        if cfg.object_lock && !rc.versioning_enabled(&rclone::s3_root(&cfg.bucket, ""))? {
+        if cfg.require_versioning && !rc.versioning_enabled(&rclone::s3_root(&cfg.bucket, ""))? {
             return Err(format!(
-                "s3 target `{name}`: objectLock is set but bucket {} has no versioning enabled",
+                "s3 target `{name}`: requireVersioning is set but bucket {} has no versioning enabled",
                 cfg.bucket
             ));
         }
@@ -1509,6 +1533,24 @@ pub(crate) fn check_restored(
     }
 }
 
+/// A fresh 0700 dir under the plugin's state dir: restored data is backup
+/// content and must not land in a shared temp dir.
+pub(crate) fn restore_scratch(state_dir: &Path) -> Result<PathBuf, String> {
+    use std::os::unix::fs::DirBuilderExt;
+    let parent = state_dir.join("backup-stage").join(".s3-restore-check");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&parent)
+        .map_err(|e| format!("create {}: {e}", parent.display()))?;
+    let dir = parent.join(unique());
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|e| format!("create {}: {e}", dir.display()))?;
+    Ok(dir)
+}
+
 /// Pull `slot` (default: the newest) of target `name` into a scratch dir that
 /// is removed afterwards, then verify it. Never touches the stage.
 pub fn restore_check(name: &str, slot: Option<&str>) -> Result<RestoreCheck, String> {
@@ -1533,7 +1575,7 @@ pub fn restore_check(name: &str, slot: Option<&str>) -> Result<RestoreCheck, Str
     };
     let manifest = remote.manifest(&slot)?;
     let sums = remote.remote_sums(&slot)?;
-    let scratch = std::env::temp_dir().join(format!("orca-s3-restore-check-{}", unique()));
+    let scratch = restore_scratch(&state_dir()?)?;
     let payload = scratch.join(PAYLOAD);
     let result = remote
         .rclone
@@ -1562,14 +1604,14 @@ mod tests {
             r#"{"endpoint":"https://S3.Example.com/","region":"auto","bucket":"backups",
                 "prefix":"/immich/","addressing":"virtual-host","storageClass":"STANDARD_IA",
                 "accessKeyId":"AKIA","secretKeySecret":"s3.x.key","keepLast":5,
-                "objectLock":true,"stage":"/var/stage"}"#,
+                "requireVersioning":true,"stage":"/var/stage"}"#,
         )
         .unwrap();
         assert_eq!(cfg.prefix, "immich");
         assert_eq!(cfg.addressing, Addressing::VirtualHost);
         assert_eq!(cfg.secret_key_ref("n"), "s3.x.key");
         assert_eq!(cfg.keep_last(), 5);
-        assert!(cfg.object_lock);
+        assert!(cfg.require_versioning);
         assert_eq!(cfg.backing_key(), "s3://s3.example.com/backups/immich");
         assert_eq!(
             cfg.stage_dir("x", Path::new("/s")).unwrap(),
@@ -2782,5 +2824,35 @@ mod tests {
         reconcile(a.path(), &binding(), &remote).unwrap();
         assert!(!remote.list().unwrap().contains("live/1"));
         remote.remove("live/2").unwrap();
+    }
+
+    #[test]
+    fn synced_slots_from_before_verification_get_verified() {
+        let f = fleet();
+        write_slot(&f.a, "g/1", "one");
+        f.sync(&f.a).unwrap();
+        fs::remove_file(f.a.join(VERIFIED)).unwrap();
+        f.sync(&f.a).unwrap();
+        assert!(read_verified(&f.a).contains("g/1"));
+    }
+
+    #[test]
+    fn restore_scratch_is_private_and_under_state() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let d = restore_scratch(tmp.path()).unwrap();
+        assert!(d.starts_with(tmp.path()));
+        assert_eq!(
+            fs::metadata(&d).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(d.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
     }
 }
