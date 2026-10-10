@@ -39,6 +39,7 @@ plugin-toolkit = { git = "https://github.com/argyle-labs/orca", tag = "v0.2.1-rc
 # `#[tokio::test]`. `serde_json` is reached through `plugin_toolkit::serde_json`,
 # so it needs no direct dep.
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tempfile = "3"
 
 # Match orca's workspace lint floor: discarding a Result/Option via
 # `let _ = ...` was a load-bearing past incident, so keep it a hard error here

@@ -30,6 +30,10 @@
 //! string or logged. `validate_spec` rejects a spec that declares inline secret
 //! material in the option string.
 
+pub mod backup_target;
+pub mod rclone;
+pub mod tools;
+
 use std::path::Path;
 use std::sync::Arc;
 
@@ -205,9 +209,33 @@ fn is_secret_option(key: &str) -> bool {
         || (k.ends_with("_key") && k != "access_key")
 }
 
+/// An `http(s)://host[...]` URL with no embedded credentials.
+pub(crate) fn validate_endpoint(endpoint: &str) -> Result<(), StorageError> {
+    let Some(rest) = endpoint
+        .strip_prefix("https://")
+        .or_else(|| endpoint.strip_prefix("http://"))
+    else {
+        // The value is not echoed: a malformed one may carry credentials.
+        return Err(StorageError::Other(
+            "s3: `endpoint=` must be an http:// or https:// URL".into(),
+        ));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return Err(StorageError::Other(
+            "s3: the endpoint must not embed credentials (user@host); use access_key and the credential SecretRef"
+                .into(),
+        ));
+    }
+    if authority.is_empty() {
+        return Err(StorageError::Other("s3: `endpoint=` has no host".into()));
+    }
+    Ok(())
+}
+
 /// S3 bucket naming rules: 3-63 characters of lowercase letters, digits, `.`
 /// and `-`; alphanumeric at both ends; no `..`; not shaped like an IPv4 address.
-fn validate_bucket_name(b: &str) -> Result<(), StorageError> {
+pub(crate) fn validate_bucket_name(b: &str) -> Result<(), StorageError> {
     let bad = |why: &str| {
         Err(StorageError::Other(format!(
             "s3: invalid bucket name `{b}`: {why}"
@@ -282,25 +310,7 @@ pub fn validate_s3_config(spec: &MountSpec) -> Result<S3Config, StorageError> {
     let endpoint = endpoint.ok_or_else(|| {
         StorageError::Other("s3: `endpoint=` is required in the mount options".into())
     })?;
-    let Some(rest) = endpoint
-        .strip_prefix("https://")
-        .or_else(|| endpoint.strip_prefix("http://"))
-    else {
-        // The value is not echoed: a malformed one may carry credentials.
-        return Err(StorageError::Other(
-            "s3: `endpoint=` must be an http:// or https:// URL".into(),
-        ));
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.contains('@') {
-        return Err(StorageError::Other(
-            "s3: the endpoint must not embed credentials (user@host); use access_key and the credential SecretRef"
-                .into(),
-        ));
-    }
-    if authority.is_empty() {
-        return Err(StorageError::Other("s3: `endpoint=` has no host".into()));
-    }
+    validate_endpoint(&endpoint)?;
     let region = region.filter(|r| !r.is_empty()).ok_or_else(|| {
         StorageError::Other("s3: `region=` is required in the mount options".into())
     })?;
