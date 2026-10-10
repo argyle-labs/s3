@@ -714,7 +714,9 @@ fn is_valid_id(id: &str) -> bool {
 }
 
 /// The camelCase keys this build's `BackupRecord` reads. Any other key is kept
-/// on pull but never interpreted.
+/// on pull but never interpreted. `writer` is checked on its own (see
+/// [`validate_manifest`]) and stays out of this list, so a remote manifest
+/// that adds it still backfills a local one that lacks it.
 const KNOWN_FIELDS: &[&str] = &[
     "id",
     "kind",
@@ -2005,6 +2007,7 @@ mod tests {
             checksum: None,
             note: None,
             system: String::new(),
+            writer: None,
         };
         serde_json::to_string_pretty(&rec).unwrap()
     }
@@ -2154,6 +2157,7 @@ mod tests {
             checksum: Some("c".into()),
             note: Some("n".into()),
             system: "s".into(),
+            writer: None,
         };
         let Value::Object(obj) = serde_json::to_value(&rec).unwrap() else {
             panic!("not an object");
