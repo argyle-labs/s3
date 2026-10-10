@@ -410,11 +410,28 @@ impl Default for S3Backend {
 
 /// The program, argv and environment that mount `cfg` at `target`. Pure, so
 /// each tool's invocation is testable. Secrets ride the environment only.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct MountInvocation {
     pub program: String,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
+}
+
+/// Environment values are credentials (secret key, crypt and session material),
+/// so Debug prints only their names.
+impl std::fmt::Debug for MountInvocation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let env: Vec<String> = self
+            .env
+            .iter()
+            .map(|(k, _)| format!("{k}=<redacted>"))
+            .collect();
+        f.debug_struct("MountInvocation")
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("env", &env)
+            .finish()
+    }
 }
 
 pub fn mount_invocation(cfg: &S3Config, target: &str, secret: &str) -> MountInvocation {
@@ -1144,5 +1161,15 @@ mod tests {
             Some("op://x"),
         );
         assert!(validate_s3_config(&spec).is_ok());
+    }
+
+    #[test]
+    fn mount_invocation_debug_redacts_env_values() {
+        let inv = mount_invocation(&tool_cfg("rclone", ""), "/mnt/o", "s3cr3t");
+        let dbg = format!("{inv:?}");
+        assert!(!dbg.contains("s3cr3t"), "{dbg}");
+        assert!(dbg.contains("RCLONE_S3_SECRET_ACCESS_KEY=<redacted>"));
+        let inv = mount_invocation(&tool_cfg("goofys", ""), "/mnt/o", "s3cr3t");
+        assert!(!format!("{inv:?}").contains("s3cr3t"));
     }
 }
