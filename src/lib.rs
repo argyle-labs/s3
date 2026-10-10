@@ -180,6 +180,7 @@ fn normalize_bucket(source: &str) -> Result<(String, String), StorageError> {
     if bucket.is_empty() {
         return Err(StorageError::Other("s3 bucket is empty".into()));
     }
+    validate_bucket_name(bucket)?;
     let prefix: Vec<&str> = prefix.split('/').filter(|c| !c.is_empty()).collect();
     if prefix.iter().any(|c| *c == "." || *c == "..") {
         return Err(StorageError::Other(
@@ -187,6 +188,51 @@ fn normalize_bucket(source: &str) -> Result<(String, String), StorageError> {
         ));
     }
     Ok((bucket.to_string(), prefix.join("/")))
+}
+
+/// Option keys that carry secret material, which must arrive as a `SecretRef`.
+fn is_secret_option(key: &str) -> bool {
+    let k = key
+        .trim_start_matches('-')
+        .to_ascii_lowercase()
+        .replace('-', "_");
+    k.contains("secret")
+        || k.contains("session_token")
+        || k.contains("password")
+        || k.contains("passwd")
+        || k == "key"
+        || k == "token"
+        || (k.ends_with("_key") && k != "access_key")
+}
+
+/// S3 bucket naming rules: 3-63 characters of lowercase letters, digits, `.`
+/// and `-`; alphanumeric at both ends; no `..`; not shaped like an IPv4 address.
+fn validate_bucket_name(b: &str) -> Result<(), StorageError> {
+    let bad = |why: &str| {
+        Err(StorageError::Other(format!(
+            "s3: invalid bucket name `{b}`: {why}"
+        )))
+    };
+    if !(3..=63).contains(&b.len()) {
+        return bad("must be 3-63 characters");
+    }
+    if !b
+        .bytes()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'.' || c == b'-')
+    {
+        return bad("only lowercase letters, digits, `.` and `-` are allowed");
+    }
+    let alnum = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+    if !alnum(b.as_bytes()[0]) || !alnum(b.as_bytes()[b.len() - 1]) {
+        return bad("must start and end with a letter or digit");
+    }
+    if b.contains("..") {
+        return bad("must not contain `..`");
+    }
+    if b.split('.').count() == 4 && b.split('.').all(|p| p.parse::<u8>().is_ok()) {
+        return bad("must not be formatted as an IP address");
+    }
+    Ok(())
 }
 
 /// Parse + validate an S3 mount spec into a typed [`S3Config`], enforcing the
@@ -221,7 +267,7 @@ pub fn validate_s3_config(spec: &MountSpec) -> Result<S3Config, StorageError> {
             ("tool", Some(v)) => tool = MountTool::parse(&v)?,
             // The secret key must never be declared inline in the store — it is a
             // secrets-domain `SecretRef` carried in the spec's `credential`.
-            ("secret_key" | "secret_access_key" | "password", _) => {
+            (k, _) if is_secret_option(k) => {
                 return Err(StorageError::Other(
                     "s3: the secret access key must be supplied as a credential SecretRef, \
                      never as an inline option"
@@ -236,9 +282,24 @@ pub fn validate_s3_config(spec: &MountSpec) -> Result<S3Config, StorageError> {
     let endpoint = endpoint.ok_or_else(|| {
         StorageError::Other("s3: `endpoint=` is required in the mount options".into())
     })?;
-    if !(endpoint.starts_with("https://") || endpoint.starts_with("http://")) {
+    let Some(rest) = endpoint
+        .strip_prefix("https://")
+        .or_else(|| endpoint.strip_prefix("http://"))
+    else {
         return Err(StorageError::Other(format!(
             "s3: `endpoint={endpoint}` must be an http:// or https:// URL"
+        )));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return Err(StorageError::Other(
+            "s3: the endpoint must not embed credentials (user@host); use access_key and the credential SecretRef"
+                .into(),
+        ));
+    }
+    if authority.is_empty() {
+        return Err(StorageError::Other(format!(
+            "s3: `endpoint={endpoint}` has no host"
         )));
     }
     let region = region.filter(|r| !r.is_empty()).ok_or_else(|| {
@@ -347,86 +408,96 @@ impl Default for S3Backend {
     }
 }
 
-/// Launch the configured FUSE tool to mount `bucket` at `target`. The resolved
-/// secret is passed through the child's environment (never the command line /
-/// option string). Returns once the tool has been spawned; long-lived
-/// supervision (restart-on-crash) is orca core's job once the UserspaceProcess
-/// applier lands — see the module docs and README.
-///
-/// `secret` is the *resolved* secret access key. In the wired-up flow orca's
-/// secrets domain resolves `cfg.secret_access_key` before calling the backend;
-/// until that seam exists, callers pass the raw `SecretRef` inner string.
-async fn spawn_mount(cfg: &S3Config, target: &str, secret: &str) -> Result<(), S3Error> {
-    let bin = cfg.tool.binary();
-    which(bin).ok_or_else(|| S3Error::MissingTool(bin.to_string()))?;
+/// The program, argv and environment that mount `cfg` at `target`. Pure, so
+/// each tool's invocation is testable. Secrets ride the environment only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountInvocation {
+    pub program: String,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
 
-    let mut cmd = match cfg.tool {
+pub fn mount_invocation(cfg: &S3Config, target: &str, secret: &str) -> MountInvocation {
+    let mut args: Vec<String> = Vec::new();
+    let mut env: Vec<(String, String)> = Vec::new();
+    match cfg.tool {
         MountTool::MountpointS3 => {
-            // `mount-s3 <bucket> <mountpoint> --endpoint-url <ep> --region <r>`
-            let mut c = Command::new(bin);
-            c = c
-                .arg(&cfg.bucket)
-                .arg(target)
-                .arg("--endpoint-url")
-                .arg(&cfg.endpoint)
-                .arg("--region")
-                .arg(&cfg.region);
+            args.extend([
+                cfg.bucket.clone(),
+                target.to_string(),
+                "--endpoint-url".into(),
+                cfg.endpoint.clone(),
+                "--region".into(),
+                cfg.region.clone(),
+            ]);
             if cfg.addressing == Addressing::Path {
-                c = c.arg("--force-path-style");
+                args.push("--force-path-style".into());
             }
             if !cfg.prefix.is_empty() {
-                c = c.arg("--prefix").arg(format!("{}/", cfg.prefix));
+                args.extend(["--prefix".into(), format!("{}/", cfg.prefix)]);
             }
-            for e in &cfg.extra {
-                c = c.arg(e);
+            if let Some(sc) = &cfg.storage_class {
+                args.extend(["--storage-class".into(), sc.clone()]);
             }
-            c
+            args.extend(cfg.extra.iter().cloned());
         }
         MountTool::Rclone => {
-            // Endpoint, region, addressing and credentials ride `rclone_env`.
-            let mut c = Command::new(bin);
-            c = c.arg("mount").arg(rclone_remote(cfg)).arg(target);
-            for e in &cfg.extra {
-                c = c.arg(e);
-            }
-            for (k, v) in rclone_env(cfg, secret) {
-                c = c.env(k, v);
-            }
-            return c.spawn().map(|_| ()).map_err(Into::into);
+            // Endpoint, region, addressing, storage class and credentials ride `rclone_env`.
+            args.extend(["mount".into(), rclone_remote(cfg), target.to_string()]);
+            args.extend(cfg.extra.iter().cloned());
+            env = rclone_env(cfg, secret);
         }
         MountTool::Goofys => {
-            // `goofys --endpoint <ep> --region <r> <bucket> <mountpoint>`
-            let mut c = Command::new(bin);
-            c = c
-                .arg("--endpoint")
-                .arg(&cfg.endpoint)
-                .arg("--region")
-                .arg(&cfg.region);
+            args.extend([
+                "--endpoint".into(),
+                cfg.endpoint.clone(),
+                "--region".into(),
+                cfg.region.clone(),
+            ]);
             if cfg.addressing == Addressing::VirtualHost {
-                c = c.arg("--subdomain");
+                args.push("--subdomain".into());
             }
-            for e in &cfg.extra {
-                c = c.arg(e);
+            if let Some(sc) = &cfg.storage_class {
+                args.extend(["--storage-class".into(), sc.clone()]);
             }
+            args.extend(cfg.extra.iter().cloned());
             let bucket = if cfg.prefix.is_empty() {
                 cfg.bucket.clone()
             } else {
                 format!("{}:{}", cfg.bucket, cfg.prefix)
             };
-            c.arg(bucket).arg(target)
+            args.extend([bucket, target.to_string()]);
         }
-    };
+    }
+    if cfg.tool != MountTool::Rclone {
+        // The AWS SDK convention both mountpoint-s3 and goofys read.
+        env = vec![
+            ("AWS_ACCESS_KEY_ID".into(), cfg.access_key_id.clone()),
+            ("AWS_SECRET_ACCESS_KEY".into(), secret.to_string()),
+        ];
+    }
+    MountInvocation {
+        program: cfg.tool.binary().to_string(),
+        args,
+        env,
+    }
+}
 
-    // Credentials via environment — the standard AWS SDK / tool convention —
-    // so the secret never appears on the command line or in the option string.
-    cmd = cmd
-        .env("AWS_ACCESS_KEY_ID", &cfg.access_key_id)
-        .env("AWS_SECRET_ACCESS_KEY", secret);
-
-    // Spawn the long-lived FUSE daemon. It backgrounds itself (mountpoint-s3,
-    // goofys) or stays foreground (rclone); either way the mount is realized
-    // once spawn succeeds. Supervision of the resulting process is the core
-    // UserspaceProcess-applier follow-up.
+/// Launch the configured FUSE tool. Returns once spawned; supervision of the
+/// long-lived process is orca core's UserspaceProcess applier.
+///
+/// `secret` is the resolved secret access key; until core resolves the
+/// `SecretRef` before calling the backend, callers pass its inner string.
+async fn spawn_mount(cfg: &S3Config, target: &str, secret: &str) -> Result<(), S3Error> {
+    let inv = mount_invocation(cfg, target, secret);
+    which(&inv.program).ok_or_else(|| S3Error::MissingTool(inv.program.clone()))?;
+    let mut cmd = Command::new(&inv.program);
+    for a in &inv.args {
+        cmd = cmd.arg(a);
+    }
+    for (k, v) in &inv.env {
+        cmd = cmd.env(k, v);
+    }
     cmd.spawn()?;
     Ok(())
 }
@@ -694,7 +765,7 @@ mod tests {
     #[test]
     fn validate_rejects_missing_endpoint() {
         let spec = s3_spec(
-            "b",
+            "bkt",
             Some("region=us-east-1,access_key=AKIA"),
             Some("op://x"),
         );
@@ -705,7 +776,7 @@ mod tests {
     #[test]
     fn validate_rejects_missing_region() {
         let spec = s3_spec(
-            "b",
+            "bkt",
             Some("endpoint=https://s3.example.com,access_key=AKIA"),
             Some("op://x"),
         );
@@ -716,7 +787,7 @@ mod tests {
     #[test]
     fn validate_rejects_missing_access_key() {
         let spec = s3_spec(
-            "b",
+            "bkt",
             Some("endpoint=https://s3.example.com,region=us-east-1"),
             Some("op://x"),
         );
@@ -727,7 +798,7 @@ mod tests {
     #[test]
     fn validate_rejects_missing_credential_secretref() {
         // Everything present except the secret-access-key SecretRef.
-        let spec = s3_spec("b", Some(HAPPY_OPTS), None);
+        let spec = s3_spec("bkt", Some(HAPPY_OPTS), None);
         let err = validate_s3_config(&spec).expect_err("missing credential rejected");
         assert!(err.to_string().contains("SecretRef"), "got: {err}");
     }
@@ -735,7 +806,7 @@ mod tests {
     #[test]
     fn validate_rejects_inline_secret_material() {
         let spec = s3_spec(
-            "b",
+            "bkt",
             Some("endpoint=https://s3.example.com,region=us-east-1,access_key=AKIA,secret_key=hunter2"),
             Some("op://x"),
         );
@@ -751,14 +822,14 @@ mod tests {
             ("goofys", MountTool::Goofys),
         ] {
             let spec = s3_spec(
-                "b",
+                "bkt",
                 Some(&format!("{HAPPY_OPTS},tool={name}")),
                 Some("op://x"),
             );
             assert_eq!(validate_s3_config(&spec).unwrap().tool, expect);
         }
         let spec = s3_spec(
-            "b",
+            "bkt",
             Some(&format!("{HAPPY_OPTS},tool=nope")),
             Some("op://x"),
         );
@@ -768,7 +839,7 @@ mod tests {
     #[test]
     fn validate_preserves_unknown_options_in_extra() {
         let spec = s3_spec(
-            "b",
+            "bkt",
             Some(&format!("{HAPPY_OPTS},allow-other,uid=1000")),
             Some("op://x"),
         );
@@ -814,7 +885,7 @@ mod tests {
     #[tokio::test]
     async fn validate_spec_backend_method_rejects_missing_creds() {
         let backend = S3Backend::default();
-        let spec = s3_spec("b", Some(HAPPY_OPTS), None);
+        let spec = s3_spec("bkt", Some(HAPPY_OPTS), None);
         assert!(backend.validate_spec(&spec).await.is_err());
     }
 
@@ -858,7 +929,7 @@ mod tests {
 
     fn cfg(opts: &str) -> S3Config {
         validate_s3_config(&s3_spec(
-            "s3://b/backups/immich/",
+            "s3://bkt/backups/immich/",
             Some(opts),
             Some("op://x"),
         ))
@@ -870,10 +941,10 @@ mod tests {
         let c = cfg(HAPPY_OPTS);
         assert_eq!(
             (c.bucket.as_str(), c.prefix.as_str()),
-            ("b", "backups/immich")
+            ("bkt", "backups/immich")
         );
-        assert_eq!(rclone_remote(&c), ":s3:b/backups/immich");
-        let spec = s3_spec("s3://b/../x", Some(HAPPY_OPTS), Some("op://x"));
+        assert_eq!(rclone_remote(&c), ":s3:bkt/backups/immich");
+        let spec = s3_spec("s3://bkt/../x", Some(HAPPY_OPTS), Some("op://x"));
         assert!(validate_s3_config(&spec).is_err());
     }
 
@@ -884,7 +955,7 @@ mod tests {
         assert_eq!(vh.addressing, Addressing::VirtualHost);
         assert!(render_s3_options(&vh).contains("addressing=virtual-host"));
         let spec = s3_spec(
-            "b",
+            "bkt",
             Some(&format!("{HAPPY_OPTS},addressing=dns")),
             Some("op://x"),
         );
@@ -898,7 +969,7 @@ mod tests {
             "endpoint=https://s3.example.com,region=,access_key=A",
         ] {
             assert!(
-                validate_s3_config(&s3_spec("b", Some(opts), Some("op://x"))).is_err(),
+                validate_s3_config(&s3_spec("bkt", Some(opts), Some("op://x"))).is_err(),
                 "{opts}"
             );
         }
@@ -933,5 +1004,145 @@ mod tests {
         let c = cfg(HAPPY_OPTS);
         assert!(!rclone_remote(&c).contains("op://"));
         assert!(!render_s3_options(&c).contains("op://"));
+    }
+
+    fn tool_cfg(tool: &str, extra: &str) -> S3Config {
+        cfg(&format!(
+            "{HAPPY_OPTS},tool={tool},storage_class=STANDARD_IA{extra}"
+        ))
+    }
+
+    #[test]
+    fn mountpoint_s3_argv() {
+        let inv = mount_invocation(&tool_cfg("mountpoint-s3", ""), "/mnt/o", "s3cr3t");
+        assert_eq!(inv.program, "mount-s3");
+        assert_eq!(
+            inv.args,
+            [
+                "bkt",
+                "/mnt/o",
+                "--endpoint-url",
+                "https://s3.example.com",
+                "--region",
+                "us-east-1",
+                "--force-path-style",
+                "--prefix",
+                "backups/immich/",
+                "--storage-class",
+                "STANDARD_IA"
+            ]
+        );
+        assert!(inv
+            .env
+            .contains(&("AWS_SECRET_ACCESS_KEY".into(), "s3cr3t".into())));
+        assert!(!inv.args.iter().any(|a| a.contains("s3cr3t")));
+    }
+
+    #[test]
+    fn goofys_argv() {
+        let inv = mount_invocation(
+            &tool_cfg("goofys", ",addressing=virtual-host"),
+            "/mnt/o",
+            "s3cr3t",
+        );
+        assert_eq!(inv.program, "goofys");
+        assert_eq!(
+            inv.args,
+            [
+                "--endpoint",
+                "https://s3.example.com",
+                "--region",
+                "us-east-1",
+                "--subdomain",
+                "--storage-class",
+                "STANDARD_IA",
+                "bkt:backups/immich",
+                "/mnt/o"
+            ]
+        );
+        assert!(!inv.args.iter().any(|a| a.contains("s3cr3t")));
+    }
+
+    #[test]
+    fn rclone_argv_and_env() {
+        let inv = mount_invocation(&tool_cfg("rclone", ""), "/mnt/o", "s3cr3t");
+        assert_eq!(inv.program, "rclone");
+        assert_eq!(inv.args, ["mount", ":s3:bkt/backups/immich", "/mnt/o"]);
+        assert!(inv
+            .env
+            .contains(&("RCLONE_S3_STORAGE_CLASS".into(), "STANDARD_IA".into())));
+        assert!(inv
+            .env
+            .contains(&("RCLONE_S3_SECRET_ACCESS_KEY".into(), "s3cr3t".into())));
+        assert!(!inv.env.iter().any(|(k, _)| k.starts_with("AWS_")));
+    }
+
+    #[test]
+    fn endpoint_userinfo_is_rejected() {
+        for ep in [
+            "https://user:pw@s3.example.com",
+            "https://AKIA@s3.example.com/x",
+            "https://",
+        ] {
+            let spec = s3_spec(
+                "bucket",
+                Some(&format!("endpoint={ep},region=r,access_key=A")),
+                Some("op://x"),
+            );
+            assert!(validate_s3_config(&spec).is_err(), "{ep}");
+        }
+        let spec = s3_spec(
+            "bucket",
+            Some("endpoint=https://s3.example.com/p?x=a@b,region=r,access_key=A"),
+            Some("op://x"),
+        );
+        assert!(validate_s3_config(&spec).is_ok());
+    }
+
+    #[test]
+    fn bucket_names_follow_s3_rules() {
+        for ok in ["abc", "my-bucket.v2", "a1b"] {
+            assert!(validate_bucket_name(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "ab",
+            "My-Bucket",
+            "-abc",
+            "abc-",
+            "a..b",
+            "192.168.1.1",
+            "under_score",
+            &"a".repeat(64),
+        ] {
+            assert!(validate_bucket_name(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn secret_shaped_extra_options_are_rejected() {
+        for opt in [
+            "aws_secret=x",
+            "session_token=x",
+            "aws-session-token=x",
+            "--sse-customer-key=x",
+            "sse_kms_key=x",
+            "key=x",
+            "token=x",
+            "db_password=x",
+            "passwd=x",
+        ] {
+            let spec = s3_spec(
+                "bucket",
+                Some(&format!("{HAPPY_OPTS},{opt}")),
+                Some("op://x"),
+            );
+            assert!(validate_s3_config(&spec).is_err(), "{opt}");
+        }
+        let spec = s3_spec(
+            "bucket",
+            Some(&format!("{HAPPY_OPTS},allow-other,uid=1000")),
+            Some("op://x"),
+        );
+        assert!(validate_s3_config(&spec).is_ok());
     }
 }
