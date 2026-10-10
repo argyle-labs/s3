@@ -286,9 +286,10 @@ pub fn validate_s3_config(spec: &MountSpec) -> Result<S3Config, StorageError> {
         .strip_prefix("https://")
         .or_else(|| endpoint.strip_prefix("http://"))
     else {
-        return Err(StorageError::Other(format!(
-            "s3: `endpoint={endpoint}` must be an http:// or https:// URL"
-        )));
+        // The value is not echoed: a malformed one may carry credentials.
+        return Err(StorageError::Other(
+            "s3: `endpoint=` must be an http:// or https:// URL".into(),
+        ));
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.contains('@') {
@@ -298,9 +299,7 @@ pub fn validate_s3_config(spec: &MountSpec) -> Result<S3Config, StorageError> {
         ));
     }
     if authority.is_empty() {
-        return Err(StorageError::Other(format!(
-            "s3: `endpoint={endpoint}` has no host"
-        )));
+        return Err(StorageError::Other("s3: `endpoint=` has no host".into()));
     }
     let region = region.filter(|r| !r.is_empty()).ok_or_else(|| {
         StorageError::Other("s3: `region=` is required in the mount options".into())
@@ -1107,6 +1106,18 @@ mod tests {
                 Some("op://x"),
             );
             assert!(validate_s3_config(&spec).is_err(), "{ep}");
+        }
+        for ep in [
+            "user:hunter2@s3.example.com",
+            "https://user:hunter2@s3.example.com",
+        ] {
+            let spec = s3_spec(
+                "bucket",
+                Some(&format!("endpoint={ep},region=r,access_key=A")),
+                Some("op://x"),
+            );
+            let err = validate_s3_config(&spec).unwrap_err().to_string();
+            assert!(!err.contains("hunter2"), "{err}");
         }
         let spec = s3_spec(
             "bucket",
