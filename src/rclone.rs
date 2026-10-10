@@ -344,7 +344,7 @@ fn extract_member(zip: &Path, member: &str, dest: &Path) -> Result<(), String> {
 }
 
 /// One S3-compatible bucket location and its access key.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct S3Conn {
     pub endpoint: String,
     pub region: String,
@@ -355,6 +355,21 @@ pub struct S3Conn {
     pub secret_access_key: String,
     pub bucket: String,
     pub prefix: String,
+}
+
+impl std::fmt::Debug for S3Conn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S3Conn")
+            .field("endpoint", &self.endpoint)
+            .field("region", &self.region)
+            .field("path_style", &self.path_style)
+            .field("storage_class", &self.storage_class)
+            .field("access_key_id", &self.access_key_id)
+            .field("secret_access_key", &"<redacted>")
+            .field("bucket", &self.bucket)
+            .field("prefix", &self.prefix)
+            .finish()
+    }
 }
 
 /// The `:s3:` path the crypt layer wraps.
@@ -648,10 +663,12 @@ impl Rclone {
     /// Push slots from `src` to `dst`: payloads first, then each
     /// `manifest.json`, so an interrupted push never leaves a remote slot that
     /// looks committed but is partial.
+    /// `--ignore-existing`: a file already at the destination (another host's
+    /// slot written since the listing) is never overwritten.
     pub fn push_slots(&self, src: &str, dst: &str, slots: &BTreeSet<String>) -> Result<(), String> {
         for filter in push_filters(slots) {
             self.run(
-                &["copy", "--filter-from", "-", src, dst],
+                &["copy", "--ignore-existing", "--filter-from", "-", src, dst],
                 Some(&filter),
                 COPY_TIMEOUT,
             )
@@ -1310,5 +1327,21 @@ game-saves/x/notes.txt
             slots.into_iter().collect::<Vec<_>>(),
             vec!["game-saves/bragi/20261004-030000".to_string()]
         );
+    }
+
+    #[test]
+    fn s3_conn_debug_redacts_the_secret() {
+        let c = S3Conn {
+            endpoint: "https://s3.example.com".into(),
+            region: "r".into(),
+            path_style: true,
+            storage_class: None,
+            access_key_id: "AK".into(),
+            secret_access_key: "hunter2".into(),
+            bucket: "b".into(),
+            prefix: String::new(),
+        };
+        let d = format!("{c:?}");
+        assert!(!d.contains("hunter2") && d.contains("<redacted>"), "{d}");
     }
 }

@@ -104,13 +104,25 @@ pub(crate) fn plan_keys(
 async fn s3_backup_target_init_keys(args: InitKeysArgs, ctx: &ToolCtx) -> Result<InitKeys> {
     require_admin("s3.backup_target.init_keys", ctx)?;
     let cfg = backup_target::load_target_config(&args.name).map_err(|e| anyhow!(e))?;
+    if !args.execute {
+        return init_keys(&args, &cfg);
+    }
+    backup_target::with_stage_lock(&args.name, || init_keys(&args, &cfg)).map_err(|e| anyhow!(e))?
+}
+
+/// The empty check, the writes and the read-back run under the caller's stage
+/// lock, so no sync on this host can push data between them. Another host is
+/// not covered: two hosts initialising the same prefix at once can both see it
+/// empty; the secrets read-back then keeps whichever key landed, and the other
+/// host must not push until it re-reads that key.
+fn init_keys(args: &InitKeysArgs, cfg: &backup_target::S3TargetConfig) -> Result<InitKeys> {
     let refs = vec![
         cfg.crypt_password_ref(&args.name),
         cfg.crypt_salt_ref(&args.name),
     ];
     let (present, missing) = plan_keys(&refs, plugin_toolkit::secrets::exists)?;
     if !missing.is_empty()
-        && !backup_target::remote_is_empty(&args.name, &cfg).map_err(|e| anyhow!(e))?
+        && !backup_target::remote_is_empty(&args.name, cfg).map_err(|e| anyhow!(e))?
     {
         bail!(
             "s3 target `{}`: the bucket prefix already holds data but crypt key(s) {} are missing; \

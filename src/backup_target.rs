@@ -582,16 +582,77 @@ fn write_baseline(stage: &Path, binding: &Binding, slots: &BTreeSet<String>) -> 
 /// every surviving slot of a group in here.
 const VERIFIED: &str = ".orca-s3-verified.json";
 
-fn read_verified(stage: &Path) -> BTreeSet<String> {
+/// Bound to the remote like the baseline: verification against one remote
+/// says nothing about another, so a mismatch reads as empty.
+fn read_verified(stage: &Path, binding: &Binding) -> BTreeSet<String> {
     fs::read_to_string(stage.join(VERIFIED))
         .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
+        .and_then(|s| serde_json::from_str::<BaselineFile>(&s).ok())
+        .filter(|b| b.backing_key == binding.backing_key && b.target == binding.target)
+        .map(|b| b.slots)
         .unwrap_or_default()
 }
 
-fn write_verified(stage: &Path, slots: &BTreeSet<String>) -> Result<(), String> {
-    let json = serde_json::to_vec(slots).map_err(|e| e.to_string())?;
+fn write_verified(stage: &Path, binding: &Binding, slots: &BTreeSet<String>) -> Result<(), String> {
+    let file = BaselineFile {
+        backing_key: binding.backing_key.clone(),
+        target: binding.target.clone(),
+        slots: slots.clone(),
+    };
+    let json = serde_json::to_vec(&file).map_err(|e| e.to_string())?;
     write_atomic(&stage.join(VERIFIED), &json)
+}
+
+/// Local drops (slots pruned on the remote by another host) that may proceed:
+/// never one of a group's newest `keep_last` local slots, and only when every
+/// slot the group still has on the remote is verified, so the data the drop
+/// relies on is known good. Returns `(ok, kept, reasons)`.
+pub(crate) fn safe_local_deletions(
+    local: &BTreeSet<String>,
+    remote: &BTreeSet<String>,
+    deletes: &BTreeSet<String>,
+    keep_last: usize,
+    verified: &BTreeSet<String>,
+) -> (BTreeSet<String>, BTreeSet<String>, Vec<String>) {
+    let parent = |s: &str| {
+        s.rsplit_once('/')
+            .map_or(String::new(), |(p, _)| p.to_string())
+    };
+    let newest = retention_protected(local, deletes, keep_last);
+    let mut ok = BTreeSet::new();
+    let mut kept = newest.clone();
+    let mut reasons = Vec::new();
+    if !newest.is_empty() {
+        reasons.push(format!(
+            "kept locally as the newest {keep_last} of their group: {}",
+            newest.iter().cloned().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    let groups: BTreeSet<String> = deletes.difference(&newest).map(|s| parent(s)).collect();
+    for g in groups {
+        let unverified: Vec<&String> = remote
+            .iter()
+            .filter(|s| parent(s) == g && !verified.contains(*s))
+            .collect();
+        let drops = deletes
+            .iter()
+            .filter(|s| parent(s) == g && !newest.contains(*s))
+            .cloned();
+        if unverified.is_empty() {
+            ok.extend(drops);
+        } else {
+            kept.extend(drops);
+            reasons.push(format!(
+                "not dropping local slots of group `{g}`: remote slot(s) not verified: {}",
+                unverified
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    }
+    (ok, kept, reasons)
 }
 
 /// Deletions that may proceed: in each group, only when every slot left
@@ -992,9 +1053,14 @@ impl SlotRemote for RcloneRemote {
     fn list(&self) -> Result<BTreeSet<String>, String> {
         self.rclone.list_slots(&self.root)
     }
-    /// Each slot's sidecar goes up before its manifest commits the slot.
+    /// Each slot's sidecar goes up before its manifest commits the slot. An
+    /// existing sidecar may be another host's and is left alone; verification
+    /// rewrites it once the slot is proven to be this stage's copy.
     fn push(&self, stage: &Path, slots: &BTreeSet<String>) -> Result<(), String> {
         for slot in slots {
+            if self.remote_sums(slot).is_ok() {
+                continue;
+            }
             let sums = payload_sums(&stage.join(slot).join(PAYLOAD))?;
             let json = serde_json::to_string(&sums).map_err(|e| e.to_string())?;
             self.rclone.rcat(&self.sums_path(slot), &json)?;
@@ -1204,6 +1270,18 @@ pub(crate) struct Outcome {
 /// Three-way, slot-level reconcile of `stage` with `remote` (see module docs).
 /// Everything safe is done even when some slots are refused; the refusals come
 /// back as the error.
+/// The remote manifest of `slot` is byte-identical to the stage's, so the
+/// remote copy is the one this pass pushed and not another host's.
+fn ours_on_remote(stage: &Path, slot: &str, remote: &dyn SlotRemote) -> bool {
+    match (
+        fs::read_to_string(stage.join(slot).join(MANIFEST)),
+        remote.manifest(slot),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 pub(crate) fn reconcile(
     stage: &Path,
     binding: &Binding,
@@ -1243,7 +1321,7 @@ pub(crate) fn reconcile(
         &minus(&remote_all, &excluded),
     )?;
 
-    let mut verified: BTreeSet<String> = read_verified(stage)
+    let mut verified: BTreeSet<String> = read_verified(stage, binding)
         .intersection(&remote_all)
         .cloned()
         .collect();
@@ -1258,11 +1336,18 @@ pub(crate) fn reconcile(
             protected.iter().cloned().collect::<Vec<_>>().join(", ")
         ));
     }
+    // Re-list right before removing: a slot written since the first listing
+    // changes which ones survive.
     let mut purged = 0;
-    for slot in &deletable {
-        remote.remove(slot)?;
-        verified.remove(slot);
-        purged += 1;
+    if !deletable.is_empty() {
+        let fresh = remote.list()?;
+        let still: BTreeSet<String> = deletable.intersection(&fresh).cloned().collect();
+        let (ok, _, _) = safe_deletions(&fresh, &still, binding.keep_last, &verified);
+        for slot in &ok {
+            remote.remove(slot)?;
+            verified.remove(slot);
+            purged += 1;
+        }
     }
     let mut conflicts = BTreeSet::new();
     let mut to_verify: BTreeSet<String> = BTreeSet::new();
@@ -1309,7 +1394,7 @@ pub(crate) fn reconcile(
             Ok(()) => {
                 verified.insert(slot);
             }
-            Err(e) if p.push.contains(&slot) => {
+            Err(e) if p.push.contains(&slot) && ours_on_remote(stage, &slot, remote) => {
                 problems.push(format!("uploaded slot {slot} failed verification: {e}"));
                 remote.remove(&slot)?;
                 failed.insert(slot);
@@ -1324,11 +1409,19 @@ pub(crate) fn reconcile(
         }
     }
     excluded.extend(failed);
-    for slot in p.local_delete.difference(&held) {
-        delete_local_slot(stage, slot)?;
-    }
 
     let remote_now = minus(&remote.list()?, &excluded);
+    let (drops, kept_local, reasons) = safe_local_deletions(
+        &minus(&local.committed, &excluded),
+        &remote_now,
+        &p.local_delete,
+        binding.keep_last,
+        &verified,
+    );
+    problems.extend(reasons);
+    for slot in &drops {
+        delete_local_slot(stage, slot)?;
+    }
     let here = local_slots(stage)?;
     // Held slots were pruned here and stay remote only for retention; pulling
     // them back would undo the prune every pass.
@@ -1350,7 +1443,7 @@ pub(crate) fn reconcile(
     // Pulled slots were verified against their sidecar on the way in.
     verified.extend(pull.intersection(&now_local).cloned());
     verified.retain(|s| remote_now.contains(s) || held.contains(s));
-    write_verified(stage, &verified)?;
+    write_verified(stage, binding, &verified)?;
     // Only slots present on both sides enter the baseline: one listed remotely
     // but not (yet) pulled must never later read as "pruned here". Held slots
     // stay in it so they are re-evaluated for deletion, not pulled back.
@@ -1359,6 +1452,9 @@ pub(crate) fn reconcile(
         .cloned()
         .collect();
     synced.extend(held.intersection(&remote_now).cloned());
+    // Kept local drops stay in the baseline, so they are retried as drops
+    // instead of read as new local slots and pushed back.
+    synced.extend(kept_local.intersection(&now_local).cloned());
     write_baseline(stage, binding, &synced)?;
 
     if !problems.is_empty() {
@@ -1367,7 +1463,7 @@ pub(crate) fn reconcile(
     Ok(Outcome {
         pushed: p.push.len(),
         purged,
-        dropped: p.local_delete.difference(&held).count(),
+        dropped: drops.len(),
         pulled: pull.intersection(&now_local).count(),
     })
 }
@@ -1385,6 +1481,14 @@ fn open_stage(name: &str) -> Result<(S3TargetConfig, PathBuf), String> {
     let stage = cfg.stage_dir(name, &state)?;
     prepare_stage(&stage, &state, &other_stages(name, &state)?)?;
     Ok((cfg, stage))
+}
+
+/// Run `f` holding target `name`'s stage lock, which every sync of that
+/// target on this host also takes.
+pub fn with_stage_lock<T>(name: &str, f: impl FnOnce() -> T) -> Result<T, String> {
+    let (_, stage) = open_stage(name)?;
+    let _lock = StageLock::acquire(&stage, LOCK_TIMEOUT)?;
+    Ok(f())
 }
 
 /// Whether the target's bucket prefix holds anything, read without crypt keys.
@@ -2496,7 +2600,7 @@ mod tests {
         assert!(out.unwrap_err().contains("different contents"));
         assert_eq!(body(&f.b, "g/1"), "x");
         assert_eq!(body(&f.remote.root, "g/1"), "y");
-        assert!(!read_verified(&f.b).contains("g/1"));
+        assert!(!read_verified(&f.b, &binding()).contains("g/1"));
     }
 
     #[test]
@@ -2509,7 +2613,7 @@ mod tests {
         assert!(!read_baseline(&f.a, &binding()).contains("g/1"));
         f.remote.fail_verify.set(false);
         f.sync(&f.a).unwrap();
-        assert!(read_verified(&f.a).contains("g/1"));
+        assert!(read_verified(&f.a, &binding()).contains("g/1"));
         assert!(read_baseline(&f.a, &binding()).contains("g/1"));
     }
 
@@ -2831,9 +2935,18 @@ mod tests {
         let f = fleet();
         write_slot(&f.a, "g/1", "one");
         f.sync(&f.a).unwrap();
-        fs::remove_file(f.a.join(VERIFIED)).unwrap();
+        write_verified(
+            &f.a,
+            &Binding {
+                target: "elsewhere".into(),
+                ..binding()
+            },
+            &BTreeSet::from(["g/1".to_string()]),
+        )
+        .unwrap();
+        assert!(read_verified(&f.a, &binding()).is_empty());
         f.sync(&f.a).unwrap();
-        assert!(read_verified(&f.a).contains("g/1"));
+        assert!(read_verified(&f.a, &binding()).contains("g/1"));
     }
 
     #[test]
@@ -2854,5 +2967,38 @@ mod tests {
                 & 0o777,
             0o700
         );
+    }
+
+    #[test]
+    fn local_drops_keep_the_newest_and_wait_for_verified_remote() {
+        let local = set(&["g/1", "g/2", "g/3"]);
+        let remote = set(&["g/4"]);
+        let (ok, kept, why) =
+            safe_local_deletions(&local, &remote, &set(&["g/1", "g/3"]), 1, &set(&[]));
+        assert!(ok.is_empty());
+        assert_eq!(kept, set(&["g/1", "g/3"]));
+        assert!(why.iter().any(|w| w.contains("g/4")), "{why:?}");
+        let (ok, kept, _) =
+            safe_local_deletions(&local, &remote, &set(&["g/1", "g/3"]), 1, &set(&["g/4"]));
+        assert_eq!(ok, set(&["g/1"]));
+        assert_eq!(kept, set(&["g/3"]));
+    }
+
+    #[test]
+    fn a_failed_verify_never_removes_another_hosts_slot() {
+        let f = fleet();
+        write_slot(&f.a, "g/1", "one");
+        f.remote.fail_verify.set(true);
+        // Another host's manifest is already at the path when we verify.
+        let other = f.remote.root.join("g/1");
+        fs::create_dir_all(other.join(PAYLOAD)).unwrap();
+        fs::write(
+            other.join(MANIFEST),
+            foreign_manifest("g/1", "bragi", "bragi"),
+        )
+        .unwrap();
+        let err = f.sync(&f.a).unwrap_err();
+        assert!(!err.contains("failed verification"), "{err}");
+        assert!(other.join(MANIFEST).exists());
     }
 }
