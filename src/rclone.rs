@@ -713,6 +713,21 @@ impl Rclone {
         Ok(out.trim() == "Enabled")
     }
 
+    /// Byte-level comparison of a local payload with its remote copy:
+    /// `cryptcheck` behind the crypt layer (the remote holds only ciphertext,
+    /// so it re-encrypts the local side with each object's nonce), `check`
+    /// otherwise. `--one-way` because the remote may not hold extra files.
+    pub fn check_payload(&self, local: &str, remote: &str) -> Result<(), String> {
+        let sub = if remote.starts_with(CRYPT_ROOT) {
+            "cryptcheck"
+        } else {
+            "check"
+        };
+        self.run(&[sub, "--one-way", local, remote], None, COPY_TIMEOUT)
+            .map(|_| ())
+            .map_err(|e| format!("{sub} {local} {remote}: {e}"))
+    }
+
     /// Copy one slot's payload to a local dir (for a restore check).
     pub fn copy_payload(&self, slot_path: &str, dest: &str) -> Result<(), String> {
         self.run(

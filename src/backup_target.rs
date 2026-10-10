@@ -567,6 +567,72 @@ fn write_baseline(stage: &Path, binding: &Binding, slots: &BTreeSet<String>) -> 
     write_atomic(&stage.join(BASELINE), &json)
 }
 
+/// Slots whose remote copy was verified: checked against the stage after a
+/// push or adoption, or against the checksum sidecar on pull. Pruning needs
+/// every surviving slot of a group in here.
+const VERIFIED: &str = ".orca-s3-verified.json";
+
+fn read_verified(stage: &Path) -> BTreeSet<String> {
+    fs::read_to_string(stage.join(VERIFIED))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn write_verified(stage: &Path, slots: &BTreeSet<String>) -> Result<(), String> {
+    let json = serde_json::to_vec(slots).map_err(|e| e.to_string())?;
+    write_atomic(&stage.join(VERIFIED), &json)
+}
+
+/// Deletions that may proceed: in each group, only when every slot left
+/// behind (the newest `keep_last` remote slots) is verified. The rest come
+/// back as `(held, reason)`.
+pub(crate) fn safe_deletions(
+    remote: &BTreeSet<String>,
+    deletes: &BTreeSet<String>,
+    keep_last: usize,
+    verified: &BTreeSet<String>,
+) -> (BTreeSet<String>, BTreeSet<String>, Vec<String>) {
+    let parent = |s: &str| {
+        s.rsplit_once('/')
+            .map_or(String::new(), |(p, _)| p.to_string())
+    };
+    let protected = retention_protected(remote, deletes, keep_last);
+    let mut ok = BTreeSet::new();
+    let mut held = BTreeSet::new();
+    let mut reasons = Vec::new();
+    let groups: BTreeSet<String> = deletes.difference(&protected).map(|s| parent(s)).collect();
+    for g in groups {
+        let survivors: Vec<&String> = remote
+            .iter()
+            .filter(|s| parent(s) == g && (!deletes.contains(*s) || protected.contains(*s)))
+            .collect();
+        let unverified: Vec<&&String> = survivors
+            .iter()
+            .filter(|s| !verified.contains(**s))
+            .collect();
+        let group_deletes = deletes
+            .iter()
+            .filter(|s| parent(s) == g && !protected.contains(*s))
+            .cloned();
+        if unverified.is_empty() {
+            ok.extend(group_deletes);
+        } else {
+            held.extend(group_deletes);
+            reasons.push(format!(
+                "not pruning group `{g}`: surviving slot(s) not verified: {}",
+                unverified
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    }
+    held.extend(protected);
+    (ok, held, reasons)
+}
+
 // ── Manifests ─────────────────────────────────────────────────────────────
 
 fn is_valid_id(id: &str) -> bool {
@@ -885,6 +951,8 @@ pub(crate) trait SlotRemote {
     fn sizes(&self, slot: &str) -> Result<BTreeMap<String, u64>, String>;
     /// Manifest first, then the rest.
     fn remove(&self, slot: &str) -> Result<(), String>;
+    /// The remote copy of `slot` matches the stage's payload byte for byte.
+    fn verify(&self, stage: &Path, slot: &str) -> Result<(), String>;
 }
 
 struct RcloneRemote {
@@ -944,6 +1012,13 @@ impl SlotRemote for RcloneRemote {
     fn remove(&self, slot: &str) -> Result<(), String> {
         self.rclone.remove_slot(&self.at(slot))?;
         self.rclone.delete_file(&self.sums_path(slot))
+    }
+    fn verify(&self, stage: &Path, slot: &str) -> Result<(), String> {
+        let local = stage.join(slot).join(PAYLOAD);
+        self.rclone.check_payload(
+            &local.to_string_lossy(),
+            &format!("{}/{PAYLOAD}", self.at(slot)),
+        )
     }
 }
 
@@ -1158,6 +1233,13 @@ pub(crate) fn reconcile(
         &minus(&remote_all, &excluded),
     )?;
 
+    let mut verified: BTreeSet<String> = read_verified(stage)
+        .intersection(&remote_all)
+        .cloned()
+        .collect();
+    let (deletable, held, reasons) =
+        safe_deletions(&remote_all, &p.remote_delete, binding.keep_last, &verified);
+    problems.extend(reasons);
     let protected = retention_protected(&remote_all, &p.remote_delete, binding.keep_last);
     if !protected.is_empty() {
         problems.push(format!(
@@ -1166,16 +1248,22 @@ pub(crate) fn reconcile(
             protected.iter().cloned().collect::<Vec<_>>().join(", ")
         ));
     }
-    for slot in p.remote_delete.difference(&protected) {
+    let mut purged = 0;
+    for slot in &deletable {
         remote.remove(slot)?;
+        verified.remove(slot);
+        purged += 1;
     }
-    excluded.extend(protected);
     let mut conflicts = BTreeSet::new();
+    let mut to_verify: BTreeSet<String> = BTreeSet::new();
     for slot in &p.check {
         match same_slot(stage, slot, remote) {
-            SlotMatch::Same => {}
+            SlotMatch::Same => {
+                to_verify.insert(slot.clone());
+            }
             SlotMatch::Backfill(json) => {
-                write_atomic(&stage.join(slot).join(MANIFEST), json.as_bytes())?
+                write_atomic(&stage.join(slot).join(MANIFEST), json.as_bytes())?;
+                to_verify.insert(slot.clone());
             }
             SlotMatch::Different => {
                 conflicts.insert(slot.clone());
@@ -1192,16 +1280,45 @@ pub(crate) fn reconcile(
     excluded.extend(conflicts);
     if !p.push.is_empty() {
         remote.push(stage, &p.push)?;
+        to_verify.extend(p.push.iter().cloned());
     }
-    for slot in &p.local_delete {
+    // A slot pushed this pass that fails verification is taken back off the
+    // remote so the next pass pushes it again. An adopted slot (same path
+    // already remote) is another host's copy: a mismatch is a conflict and the
+    // remote is left alone.
+    let mut failed = BTreeSet::new();
+    for slot in to_verify.difference(&verified).cloned().collect::<Vec<_>>() {
+        match remote.verify(stage, &slot) {
+            Ok(()) => {
+                verified.insert(slot);
+            }
+            Err(e) if p.push.contains(&slot) => {
+                problems.push(format!("uploaded slot {slot} failed verification: {e}"));
+                remote.remove(&slot)?;
+                failed.insert(slot);
+            }
+            Err(e) => {
+                problems.push(format!(
+                    "slot {slot} already exists on the remote with different contents ({e}); \
+                     kept local copy, not overwritten"
+                ));
+                failed.insert(slot);
+            }
+        }
+    }
+    excluded.extend(failed);
+    for slot in p.local_delete.difference(&held) {
         delete_local_slot(stage, slot)?;
     }
 
     let remote_now = minus(&remote.list()?, &excluded);
     let here = local_slots(stage)?;
+    // Held slots were pruned here and stay remote only for retention; pulling
+    // them back would undo the prune every pass.
     let pull: BTreeSet<String> = remote_now
         .iter()
         .filter(|s| !here.committed.contains(*s) && !here.in_progress.contains(*s))
+        .filter(|s| !held.contains(*s))
         .cloned()
         .collect();
     match pull_into(stage, remote, &pull) {
@@ -1212,12 +1329,19 @@ pub(crate) fn reconcile(
         ),
         Err(e) => problems.push(e),
     }
+    let now_local = local_slots(stage)?.committed;
+    // Pulled slots were verified against their sidecar on the way in.
+    verified.extend(pull.intersection(&now_local).cloned());
+    verified.retain(|s| remote_now.contains(s) || held.contains(s));
+    write_verified(stage, &verified)?;
     // Only slots present on both sides enter the baseline: one listed remotely
-    // but not (yet) pulled must never later read as "pruned here".
-    let synced: BTreeSet<String> = minus(&local_slots(stage)?.committed, &excluded)
+    // but not (yet) pulled must never later read as "pruned here". Held slots
+    // stay in it so they are re-evaluated for deletion, not pulled back.
+    let mut synced: BTreeSet<String> = minus(&now_local, &excluded)
         .intersection(&remote_now)
         .cloned()
         .collect();
+    synced.extend(held.intersection(&remote_now).cloned());
     write_baseline(stage, binding, &synced)?;
 
     if !problems.is_empty() {
@@ -1225,9 +1349,9 @@ pub(crate) fn reconcile(
     }
     Ok(Outcome {
         pushed: p.push.len(),
-        purged: p.remote_delete.len(),
-        dropped: p.local_delete.len(),
-        pulled: pull.len(),
+        purged,
+        dropped: p.local_delete.difference(&held).count(),
+        pulled: pull.intersection(&now_local).count(),
     })
 }
 
@@ -1912,6 +2036,7 @@ mod tests {
         root: PathBuf,
         fail_pull: Cell<bool>,
         fail_push: Cell<bool>,
+        fail_verify: Cell<bool>,
     }
 
     impl DirRemote {
@@ -1920,6 +2045,7 @@ mod tests {
                 root: root.to_path_buf(),
                 fail_pull: Cell::new(false),
                 fail_push: Cell::new(false),
+                fail_verify: Cell::new(false),
             }
         }
     }
@@ -2005,6 +2131,13 @@ mod tests {
         fn remove(&self, slot: &str) -> Result<(), String> {
             fs::remove_file(self.root.join(slot).join(MANIFEST)).map_err(|e| e.to_string())?;
             fs::remove_dir_all(self.root.join(slot)).map_err(|e| e.to_string())
+        }
+        fn verify(&self, stage: &Path, slot: &str) -> Result<(), String> {
+            if self.fail_verify.get() {
+                return Err("checksum mismatch".into());
+            }
+            let want = payload_sums(&stage.join(slot).join(PAYLOAD))?;
+            verify_sums(&self.root.join(slot).join(PAYLOAD), &want)
         }
     }
 
@@ -2316,11 +2449,66 @@ mod tests {
 
     #[test]
     fn backfill_never_touches_local_payload_bytes() {
+        // Same sizes, different bytes: verification turns it into a conflict.
         let (f, out) = superset_case(|_| PAYLOAD.into(), "y");
-        out.unwrap();
-        assert_eq!(local_manifest(&f.b, "g/1")["writer"]["host"], "bragi");
+        assert!(out.unwrap_err().contains("different contents"));
         assert_eq!(body(&f.b, "g/1"), "x");
         assert_eq!(body(&f.remote.root, "g/1"), "y");
+        assert!(!read_verified(&f.b).contains("g/1"));
+    }
+
+    #[test]
+    fn a_pushed_slot_that_fails_verification_is_removed_and_retried() {
+        let f = fleet();
+        write_slot(&f.a, "g/1", "one");
+        f.remote.fail_verify.set(true);
+        assert!(f.sync(&f.a).unwrap_err().contains("failed verification"));
+        assert!(!f.remote.root.join("g/1").exists());
+        assert!(!read_baseline(&f.a, &binding()).contains("g/1"));
+        f.remote.fail_verify.set(false);
+        f.sync(&f.a).unwrap();
+        assert!(read_verified(&f.a).contains("g/1"));
+        assert!(read_baseline(&f.a, &binding()).contains("g/1"));
+    }
+
+    fn keep_binding(keep_last: usize) -> Binding {
+        Binding {
+            keep_last,
+            ..binding()
+        }
+    }
+
+    #[test]
+    fn retention_keeps_slots_without_churn_and_counts_real_purges() {
+        let f = fleet();
+        for s in ["g/1", "g/2", "g/3"] {
+            write_slot(&f.a, s, s);
+        }
+        reconcile(&f.a, &keep_binding(2), &f.remote).unwrap();
+        for s in ["g/1", "g/2"] {
+            fs::remove_dir_all(f.a.join(s)).unwrap();
+        }
+        // g/1 may go (g/2 and g/3 survive, both verified); g/2 is protected.
+        let err = reconcile(&f.a, &keep_binding(2), &f.remote).unwrap_err();
+        assert!(err.contains("kept on the remote"), "{err}");
+        assert_eq!(committed(&f.remote.root), set(&["g/2", "g/3"]));
+        // The protected slot is not pulled back, and stays held next pass.
+        assert_eq!(committed(&f.a), set(&["g/3"]));
+        let again = reconcile(&f.a, &keep_binding(2), &f.remote).unwrap_err();
+        assert!(again.contains("kept on the remote"));
+        assert_eq!(committed(&f.a), set(&["g/3"]));
+        assert_eq!(committed(&f.remote.root), set(&["g/2", "g/3"]));
+    }
+
+    #[test]
+    fn pruning_waits_for_unverified_survivors() {
+        let remote = set(&["g/1", "g/2", "g/3"]);
+        let (ok, held, why) = safe_deletions(&remote, &set(&["g/1"]), 2, &set(&["g/2"]));
+        assert!(ok.is_empty());
+        assert_eq!(held, set(&["g/1"]));
+        assert!(why[0].contains("g/3"));
+        let (ok, _, _) = safe_deletions(&remote, &set(&["g/1"]), 2, &set(&["g/2", "g/3"]));
+        assert_eq!(ok, set(&["g/1"]));
     }
 
     #[test]
