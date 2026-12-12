@@ -63,18 +63,18 @@ pub enum S3Error {
     Unsupported,
 }
 
-/// The userspace FUSE mount tool that realizes the object mount. Each maps a
-/// bucket onto a local mountpoint as a long-lived process; the backend picks one
-/// per the declared `tool=` option (defaulting to [`MountTool::MountpointS3`]).
 #[orca_struct]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[orca(rename_all = "kebab-case")]
+#[orca(
+    description = "The userspace FUSE mount tool that realizes the object mount. Each maps a bucket onto a local mountpoint as a long-lived process; the backend picks one per the declared `tool=` option (defaulting to `mountpoint-s3`)."
+)]
 pub enum MountTool {
-    /// AWS's `mountpoint-s3` (binary: `mount-s3`).
+    #[orca(description = "AWS's `mountpoint-s3` (binary: `mount-s3`).")]
     MountpointS3,
-    /// `rclone mount` against an S3 remote.
+    #[orca(description = "`rclone mount` against an S3 remote.")]
     Rclone,
-    /// `goofys`.
+    #[orca(description = "`goofys`.")]
     Goofys,
 }
 
@@ -110,16 +110,17 @@ impl MountTool {
     }
 }
 
-/// How bucket requests are addressed. Every S3-compatible service accepts one or
-/// both; which is configuration, never inferred from the endpoint.
 #[orca_struct]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[orca(rename_all = "kebab-case")]
+#[orca(
+    description = "How bucket requests are addressed. Every S3-compatible service accepts one or both; which is configuration, never inferred from the endpoint."
+)]
 pub enum Addressing {
-    /// `https://endpoint/bucket/key`.
+    #[orca(description = "`https://endpoint/bucket/key`.")]
     #[default]
     Path,
-    /// `https://bucket.endpoint/key`.
+    #[orca(description = "`https://bucket.endpoint/key`.")]
     VirtualHost,
 }
 
