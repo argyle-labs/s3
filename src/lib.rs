@@ -766,7 +766,7 @@ impl StorageBackend for S3Backend {
             },
             credential: spec.credential.clone(),
             secret_file: None, // s3 auth rides the credential SecretRef; no on-disk secret file
-            remount_policy: spec.remount_policy.clone(),
+            remount_policy: spec.remount_policy,
             enabled: spec.enabled,
         })
     }
