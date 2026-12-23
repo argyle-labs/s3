@@ -9,5 +9,5 @@ fn main() -> plugin_toolkit::anyhow::Result<()> {
     Plugin::named("s3")
         .version(env!("CARGO_PKG_VERSION"))
         .storage(s3::S3Backend::new("s3"))
-        .serve(&plugin_toolkit::tool_registry::INVENTORY_DISPATCHER)
+        .serve()
 }
